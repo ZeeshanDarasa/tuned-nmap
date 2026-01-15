@@ -5,8 +5,8 @@ An intelligent, staged Nmap wrapper that automatically adapts to network conditi
 ## Key Features
 
 ### 🎯 4-Stage Scanning Process
-1. **Stage 0 - Calibration**: Uses `nping` to measure network reliability (packet loss, RTT, jitter)
-2. **Stage 1 - Discovery**: Host discovery using multiple probe types (ICMP, TCP SYN, TCP ACK)
+1. **Stage 0 - Calibration**: Uses `nping` to measure network reliability (packet loss, RTT, jitter). A small sampled subset of targets is probed first to find real responders quickly.
+2. **Stage 1 - Discovery**: Host discovery with safe defaults for internal networks (ARP + ICMP + TCP SYN; TCP ACK is only used on non-private targets)
 3. **Stage 2 - Port Discovery**: Scans top 1000 ports + custom important ports (no duplicates)
 4. **Stage 3 - Deep Enumeration**: Parallel version/script scanning (-sV -sC) on discovered open ports only
 
@@ -126,6 +126,8 @@ out_bigscan/
 📊 **Resource Usage**: Stage 3 spawns multiple Nmap processes; adjust `-j` based on CPU/RAM
 🔍 **Custom Ports**: Edit `CUSTOM_PORTS` in the script to add your target-specific ports
 ⏱️ **Scan Duration**: Large networks can take hours; check logs for progress
+🔎 **Discovery Probes**: Internal/private targets use ARP + ICMP + TCP SYN by default to avoid TCP ACK false positives; TCP ACK is only used for non-private targets.
+⚡ **Calibration Sampling**: Calibration probes a small sampled subset (written to `00_calib_targets.txt`) and does a quick discovery on that list; if no responders are found, calibration may fall back to defaults.
 
 ## Troubleshooting
 

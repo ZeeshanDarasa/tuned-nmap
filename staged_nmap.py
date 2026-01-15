@@ -19,9 +19,10 @@ CUSTOM_PORTS = [
 ]
 
 DISCOVERY_PROBES = {
+    "arp": ["-PR"],
     "icmp": ["-PE", "-PP"],
     "tcp_syn": ["-PS22,80,443,445,3389"],
-    "tcp_ack": ["-PA80,443"]
+    "tcp_ack": ["-PA80,443"]  # Only used for non-private networks (see stage1_discovery)
 }
 
 # ------------------------- helpers -------------------------
@@ -83,6 +84,20 @@ def parse_open_ports(xml_path):
             host_ports.setdefault(ip, set()).update(ports)
     return host_ports
 
+# ------------------------- target helpers -------------------------
+
+def is_private_target(t):
+    """Return True if the target string is an IPv4 private address or CIDR."""
+    try:
+        # ip_network handles both single IP and CIDR when strict=False
+        net = ipaddress.ip_network(t, strict=False)
+        return net.version == 4 and net.is_private
+    except Exception:
+        return False
+
+def has_private_targets(target_lines):
+    return any(is_private_target(t.strip()) for t in target_lines if t.strip() and not t.startswith("#"))
+
 # ------------------------- reliability auto-tune -------------------------
 
 LOSS_RE = re.compile(r"Lost:\s*(\d+)\s*\(([\d.]+)%\)")
@@ -126,9 +141,9 @@ def parse_nping_stats(text):
 
 def expand_targets_for_calibration(target_lines, max_samples):
     """
-    Pull a small set of concrete IPs/hosts to test. Handles:
+    Pull a distributed set of concrete IPs/hosts to test. Handles:
     - single IP
-    - CIDR (picks first usable + mid usable when possible)
+    - CIDR (samples across the range, not just first/mid)
     Skips wildcard/range syntaxes it can't parse.
     """
     samples = []
@@ -143,23 +158,23 @@ def expand_targets_for_calibration(target_lines, max_samples):
         if "/" in t:
             try:
                 net = ipaddress.ip_network(t, strict=False)
-                # Choose a couple of representative hosts if possible
-                hosts = []
-                if net.num_addresses <= 2:
-                    hosts = [str(net.network_address)]
-                else:
-                    first = net.network_address + 1
-                    last = net.broadcast_address - 1
-                    mid = net.network_address + (net.num_addresses // 2)
-                    # Ensure mid is usable
-                    if mid == net.network_address:
-                        mid = net.network_address + 1
-                    if mid == net.broadcast_address:
-                        mid = net.broadcast_address - 1
-                    hosts = [str(first), str(mid)]
-                    if len(samples) + len(hosts) > max_samples:
-                        hosts = hosts[:max_samples - len(samples)]
-                samples.extend(hosts)
+                if net.version == 4 and net.num_addresses > 2:
+                    usable = net.num_addresses - 2  # exclude network/broadcast
+                    step = max(1, usable // max_samples)
+                    # Start from first usable address
+                    for i in range(max_samples):
+                        if len(samples) >= max_samples:
+                            break
+                        offset = 1 + i * step
+                        if offset >= usable:
+                            break
+                        host_ip = net.network_address + offset
+                        if host_ip == net.broadcast_address:
+                            break
+                        samples.append(str(host_ip))
+                    continue
+                # Very small nets fallback to existing behavior
+                samples.append(str(net.network_address))
                 continue
             except Exception:
                 continue
@@ -200,6 +215,42 @@ def nping_test(host, mode, count, delay, tcp_ports):
     rc, out = run_cmd_capture(cmd, timeout=60 + count)
     stats = parse_nping_stats(out)
     return rc, out, stats
+
+def quick_discovery_for_calibration(args, target_lines, outdir, limit):
+    """
+    Fast discovery to find real hosts for calibration without user hints.
+    Uses ARP (if private), ICMP, and TCP SYN (no TCP ACK) to avoid RST floods.
+    """
+    # Bound the scope so we don't scan an entire /16 just to pick a few hosts
+    candidate_count = max(limit * 4, limit)
+    candidates = expand_targets_for_calibration(target_lines, candidate_count)
+    if not candidates:
+        return []
+
+    # Write a tiny temp list for the quick probe
+    tmp_targets = outdir / "00_calib_targets.txt"
+    tmp_targets.write_text("\n".join(candidates) + "\n", encoding="utf-8")
+
+    xml_out = outdir / "00_calib_discovery.xml"
+    log_out = outdir / "00_calib_discovery.log"
+
+    cmd = [
+        "nmap", "-sn", "-n", "-T4",
+        "--max-retries", "1",
+        "--host-timeout", "3s",
+        "-iL", str(tmp_targets)
+    ]
+    if has_private_targets(target_lines):
+        cmd += DISCOVERY_PROBES["arp"]
+    cmd += DISCOVERY_PROBES["icmp"] + DISCOVERY_PROBES["tcp_syn"]
+    cmd += ["-oX", str(xml_out)]
+
+    rc = run_cmd_log(cmd, log_out)
+    if rc != 0 or not xml_out.exists():
+        return []
+
+    hosts = parse_up_hosts(xml_out)
+    return hosts[:limit]
 
 def classify_reliability(samples_stats):
     """
@@ -311,7 +362,12 @@ def stage0_calibrate(args, target_lines, outdir):
         return {"timing": args.timing or 3, "max_rate": args.max_rate, "initial_rtt_timeout": None, "max_rtt_timeout": None,
                 "tier": "disabled", "metrics": {}}
 
-    samples = expand_targets_for_calibration(target_lines, args.calib_samples)
+    # Try to find real responders quickly for calibration
+    quick_hosts = quick_discovery_for_calibration(args, target_lines, outdir, args.calib_samples)
+    if quick_hosts:
+        samples = quick_hosts
+    else:
+        samples = expand_targets_for_calibration(target_lines, args.calib_samples)
     if not samples:
         return {"timing": args.timing or 3, "max_rate": args.max_rate, "initial_rtt_timeout": None, "max_rtt_timeout": None,
                 "tier": "unknown", "metrics": {}}
@@ -323,7 +379,8 @@ def stage0_calibrate(args, target_lines, outdir):
     tcp_ports = args.calib_tcp_ports
 
     with open(log, "w", encoding="utf-8") as f:
-        f.write(f"Calibration samples: {samples}\n")
+        source = "quick-discovery" if quick_hosts else "distributed-sampling"
+        f.write(f"Calibration samples ({source}): {samples}\n")
         f.write(f"TCP ports for nping: {tcp_ports}\n\n")
 
         for host in samples:
@@ -367,12 +424,17 @@ def stage0_calibrate(args, target_lines, outdir):
 
     return tuned
 
-def stage1_discovery(args, outdir):
+def stage1_discovery(args, outdir, target_lines):
     xml_out = outdir / "01_discovery.xml"
     log_out = outdir / "01_discovery.log"
 
     cmd = ["nmap", "-sn", "-n", "-iL", args.targets]
-    cmd += DISCOVERY_PROBES["icmp"] + DISCOVERY_PROBES["tcp_syn"] + DISCOVERY_PROBES["tcp_ack"]
+    if has_private_targets(target_lines):
+        # Internal networks: prefer ARP + ICMP + SYN, skip ACK to avoid firewall RST floods
+        cmd += DISCOVERY_PROBES["arp"] + DISCOVERY_PROBES["icmp"] + DISCOVERY_PROBES["tcp_syn"]
+    else:
+        # External/unknown: include ACK as well
+        cmd += DISCOVERY_PROBES["icmp"] + DISCOVERY_PROBES["tcp_syn"] + DISCOVERY_PROBES["tcp_ack"]
     if args.stats_every:
         cmd += ["--stats-every", args.stats_every]
     cmd += ["-oX", str(xml_out)]
@@ -547,7 +609,7 @@ def main():
 
     # Stage 1: discovery
     print("[*] Stage 1: host discovery attempt (nmap -sn)")
-    up_hosts = stage1_discovery(args, outdir)
+    up_hosts = stage1_discovery(args, outdir, targets_lines)
 
     live_path = outdir / "live_hosts.txt"
     pn_mode = False
